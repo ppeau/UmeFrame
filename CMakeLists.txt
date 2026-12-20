@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.16)
 project(frame_hand_tracking CXX)
 
+# The app this tracker is built for (peekengine): it logs as <app>-tracker.
+set(PEEK_APP "peek" CACHE STRING "app name")
+add_compile_definitions(PEEK_TRACKER_TAG="${PEEK_APP}-tracker" PEEK_APP_NAME="${PEEK_APP}")
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
