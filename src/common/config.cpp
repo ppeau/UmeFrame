@@ -23,9 +23,11 @@ std::string lower(std::string s) {
 
 }  // namespace
 
-void Config::parse(const std::string& text) {
-    values_.clear();
-    warnings_.clear();
+void Config::parse(const std::string& text, bool append) {
+    if (!append) {
+        values_.clear();
+        warnings_.clear();
+    }
     std::istringstream in(text);
     std::string line;
     int n = 0;
@@ -64,6 +66,19 @@ bool Config::load(const std::filesystem::path& path) {
     path_ = path;
     std::error_code ec;
     mtime_ = std::filesystem::last_write_time(path, ec);
+    // user_config: settings of this user and room (the room calibration writes it), kept across updates, which
+    // replace the main file. Its values win over the main file's.
+    user_path_ = get_path("user_config", "");
+    user_mtime_ = {};
+    if (!user_path_.empty()) {
+        std::ifstream u(user_path_, std::ios::binary);
+        if (u) {
+            std::stringstream us;
+            us << u.rdbuf();
+            parse(us.str(), true);
+            user_mtime_ = std::filesystem::last_write_time(user_path_, ec);
+        }
+    }
     return true;
 }
 
@@ -71,7 +86,10 @@ bool Config::reload_if_changed() {
     if (path_.empty()) return false;
     std::error_code ec;
     auto t = std::filesystem::last_write_time(path_, ec);
-    if (ec || t == mtime_) return false;
+    std::error_code uec;
+    auto ut = user_path_.empty() ? std::filesystem::file_time_type{} : std::filesystem::last_write_time(user_path_, uec);
+    if (uec) ut = {};
+    if ((ec || t == mtime_) && ut == user_mtime_) return false;
     return load(path_);
 }
 

@@ -10,8 +10,8 @@ namespace fht {
 
 class Config {
 public:
-    // Parse text directly (used by tests and by load()).
-    void parse(const std::string& text);
+    // Parse text directly (used by tests and by load()). append: keep the values already read (a later file wins).
+    void parse(const std::string& text, bool append = false);
 
     // Load from a file. Returns false if it can't be read (the previous values are kept).
     bool load(const std::filesystem::path& path);
@@ -50,8 +50,8 @@ private:
     mutable std::set<std::string> requested_;
     mutable std::vector<std::string> warnings_;
     mutable std::set<std::string> reported_;
-    std::filesystem::path path_;
-    std::filesystem::file_time_type mtime_{};
+    std::filesystem::path path_, user_path_;  // user_path_: the file user_config names, read after path_
+    std::filesystem::file_time_type mtime_{}, user_mtime_{};
 };
 
 }  // namespace fht

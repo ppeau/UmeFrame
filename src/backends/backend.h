@@ -44,6 +44,11 @@ struct BackendInput {
     // hand holding it, often labeled as the other side.
     uint8_t controller_valid = 0;
     Vec3 controller[2]{};
+    // handpeek: hands lost a moment ago (head frame): a hand finder looks there first, where it most often comes back.
+    struct SearchHint {
+        Vec3 center, wrist, knuckle;  // the hand's middle, its wrist and its middle finger's knuckle
+    };
+    std::vector<SearchHint> hints;
 };
 
 struct BackendOutput {

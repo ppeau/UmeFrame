@@ -28,6 +28,7 @@
 #include "common/config.h"
 #include "common/frame_calibration.h"
 #include "common/pacing.h"
+#include "common/room_calib.h"
 #include "common/cpu_place.h"
 #include "common/cpu_watch.h"
 #include "common/udp.h"
@@ -46,6 +47,77 @@ namespace {
 
 std::atomic<bool> g_stop{false};
 void on_signal(int) { g_stop = true; }
+
+void log(const char* fmt, ...);
+// The general search order (mediapipe_backend.cpp, kZonesSlam*_v2), the tail of a user's own order.
+const std::vector<std::pair<int, int>> kZonesV2Left = {{7, 0}, {5, 0}, {20, 0}, {18, 3}, {8, 3}, {1, 3}, {11, 1}, {7, 2}, {14, 2},
+                                                       {3, 1}, {4, 3}, {18, 0}, {21, 0}, {7, 1}, {15, 3}, {17, 2}, {20, 2}, {0, 1}};
+const std::vector<std::pair<int, int>> kZonesV2Right = {{18, 1}, {6, 2}, {8, 0}, {22, 1}, {9, 1}, {5, 0}, {19, 2}, {3, 3}, {18, 0},
+                                                        {15, 3}, {10, 1}, {6, 0}, {5, 2}, {22, 3}, {8, 3}, {2, 0}, {15, 0}, {10, 0}, {0, 0}};
+
+// Room calibration (common/room_calib.h): the app writes a phase to room_calibration_file; on "done" the settings for this
+// room go to user_config and a report to <room_calibration_file>.result.
+void room_calibration(const fht::Config& cfg) {
+    static std::string last;
+    static bool first = true;  // what the file says when the tracker starts is old (the app restarts it after "done")
+    const std::string cmd_path = cfg.get_path("room_calibration_file", "");
+    if (cmd_path.empty()) return;
+    std::string cmd;
+    if (FILE* f = std::fopen(cmd_path.c_str(), "r")) {
+        char b[32] = {};
+        if (std::fgets(b, sizeof b, f)) cmd = b;
+        std::fclose(f);
+    }
+    while (!cmd.empty() && (cmd.back() == '\n' || cmd.back() == ' ')) cmd.pop_back();
+    if (first || cmd == last) {
+        first = false, last = cmd;
+        return;
+    }
+    last = cmd;
+    namespace c = fht::calib;
+    if (cmd == "hidden") c::set_phase(c::kHidden), log("room calibration: hands hidden, measuring the room");
+    else if (cmd == "visible") c::set_phase(c::kVisible), log("room calibration: hands in view, measuring them");
+    else if (cmd == "cancel") c::set_phase(c::kOff), log("room calibration: cancelled");
+    else if (cmd == "done") {
+        const c::Result r = c::finish();
+        log("room calibration: %s | room's best palm score %.2f (%d runs), hands' %.2f (%d runs) | check: %d finds that "
+            "weren't hands (p90 %.2f), real hands p25 %.2f median %.2f (%d) | hand size %.2f | grey: skin %.2f, past the "
+            "wrist %.2f, finds that weren't hands %.2f | detector threshold %.2f",
+            r.ok ? "done" : r.why.c_str(), r.noise, r.hidden_runs, r.hand_palm, r.visible_runs, r.false_finds, r.false_check,
+            r.real_check_p25, r.real_check_median, r.real_checks, r.hand_scale, r.skin, r.past_wrist, r.false_grey, r.min_palm);
+        const std::string user = cfg.get_path("user_config", "");
+        if (r.ok && !user.empty()) {
+            const std::string tmp = user + ".tmp";
+            if (FILE* f = std::fopen(tmp.c_str(), "w")) {
+                std::fprintf(f, "# Written by the room calibration (the app's Calibrate button). Read after tracker.conf.\n");
+                std::fprintf(f, "mediapipe_min_palm = %.2f\n", r.min_palm);
+                if (r.hand_scale > 0.7f && r.hand_scale < 1.4f) std::fprintf(f, "umetrack_hand_scale_start = %.3f\n", r.hand_scale);
+                // This user's search order per camera: where their hands were, then the general order.
+                for (const auto& [cam, smp] : r.zones) {
+                    const auto& v2 = cam == "slam_left" ? kZonesV2Left : kZonesV2Right;
+                    const auto wh = r.sizes.count(cam) ? r.sizes.at(cam) : std::pair<int, int>{0, 0};
+                    const std::string o = c::zone_order(smp, wh.first, wh.second, v2);
+                    // Logged only: on a recording it found hands no sooner than the general order (2026-12-20).
+                    log("room calibration: %s: %d hand positions, search order %s", cam.c_str(), static_cast<int>(smp.size()),
+                        o.empty() ? "(general)" : o.c_str());
+                }
+                std::fclose(f);
+                std::rename(tmp.c_str(), user.c_str());
+            }
+        }
+        const std::string res = cmd_path + ".result", tmp = res + ".tmp";
+        if (FILE* f = std::fopen(tmp.c_str(), "w")) {
+            std::fprintf(f, "ok = %d\nwhy = %s\nnoise = %.3f\nhand_palm = %.3f\nfalse_check = %.3f\nreal_check_p25 = %.3f\n"
+                         "real_check_median = %.3f\nhand_scale = %.3f\nmin_palm = %.3f\nskin = %.3f\npast_wrist = %.3f\n"
+                         "false_grey = %.3f\nhidden_runs = %d\nvisible_runs = %d\nfalse_finds = %d\nreal_checks = %d\n",
+                         r.ok ? 1 : 0, r.why.c_str(), r.noise, r.hand_palm, r.false_check, r.real_check_p25, r.real_check_median,
+                         r.hand_scale, r.min_palm, r.skin, r.past_wrist, r.false_grey, r.hidden_runs, r.visible_runs,
+                         r.false_finds, r.real_checks);
+            std::fclose(f);
+            std::rename(tmp.c_str(), res.c_str());
+        }
+    }
+}
 
 void log(const char* fmt, ...) {
     char buf[1024];
@@ -953,6 +1025,7 @@ int main(int argc, char** argv) {
         auto now = Clock::now();
         if (now - last_reload > std::chrono::seconds(1)) {
             last_reload = now;
+            room_calibration(cfg);
             if (uint32_t pc = head_feed.pc_address(); pc && pc != out.last_found) out.configure(cfg, pc);
             if (cfg.reload_if_changed()) {
                 log("config reloaded");

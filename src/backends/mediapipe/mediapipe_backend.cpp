@@ -1,3 +1,4 @@
+#include <sstream>
 // "mediapipe" backend: MediaPipe palm detection + 21 landmarks in every tracking camera, fused into 3D hands in the
 // head frame (one camera: metric hand shape placed along the rays; two or more: triangulated). docs/BACKEND_CHOICE.md.
 #include <sys/stat.h>
@@ -13,6 +14,7 @@
 #include <future>
 #include <memory>
 
+#include "common/room_calib.h"
 #include "backends/backend.h"
 #include "backends/mediapipe/hand_fusion.h"
 #include "backends/mediapipe/meta_det.h"
@@ -87,6 +89,8 @@ struct Cam {
     Track tracks[2];
     int turn = 0;
     int search_step = 0;  // handpeek: mediapipe_search_zones
+    std::vector<ZoneStep> own_zones;  // handpeek: mediapipe_zone_order_<camera> (the room calibration's), else empty
+    int hint_step = 0;                // handpeek: searches where a hand was just lost
     uint64_t frames = 0;
     // stats since the last log line
     double detect_ms = 0, landmark_ms = 0;
@@ -118,6 +122,7 @@ public:
         detect_per_frame_ = std::max(1, cfg.get_int("mediapipe_detect_cameras_per_frame", 1));
         min_palm_ = static_cast<float>(cfg.get_double("mediapipe_min_palm", 0.25));
         search_zones_ = cfg.get_int("mediapipe_search_zones", 0);  // handpeek: 0 off, 1, 2
+        hint_every_ = cfg.get_int("mediapipe_hint_every", 2);  // handpeek: 1 search in N where a hand was lost (0 off)
         min_presence_ = static_cast<float>(cfg.get_double("mediapipe_min_presence", 0.5));
         keep_presence_ = static_cast<float>(cfg.get_double("mediapipe_keep_presence", 0.4));
         detect_every_ = std::max(1, cfg.get_int("mediapipe_detect_every_n_when_tracking", 3));
@@ -185,6 +190,19 @@ public:
                                  e.c_str(), c.name.c_str());
                 }
             }
+            {  // handpeek: this camera's own search order, "zone:turn zone:turn ..." (the room calibration writes it)
+                std::istringstream zs(cfg.get_string("mediapipe_zone_order_" + c.name, ""));
+                std::string tok;
+                while (zs >> tok) {
+                    const auto colon = tok.find(':');
+                    if (colon == std::string::npos) continue;
+                    const int z = std::atoi(tok.c_str()), t = std::atoi(tok.c_str() + colon + 1);
+                    if (z >= 0 && z <= 22 && t >= 0 && t <= 3) cam->own_zones.push_back({z, t});
+                }
+                if (!cam->own_zones.empty())
+                    std::fprintf(stderr, PEEK_TRACKER_TAG ": mediapipe: %s searches in this user's order (%d steps)\n",
+                                 c.name.c_str(), static_cast<int>(cam->own_zones.size()));
+            }
             cams_.push_back(std::move(cam));
         }
         if (cams_.empty()) {
@@ -247,6 +265,7 @@ public:
         }
         head_ok_ = in.head_valid;
         head_pos_ = in.head.position;
+        hints_ = in.hints;
         // One shared pass of Meta's detector for every camera that would look for hands now (Meta-only finding).
         batch_now_ = meta_batch_ && meta_only_ && searching_now;
         for (auto& c : cams_) c->batched = false;
@@ -463,8 +482,16 @@ private:
                     z = &zones[(cam.search_step - cam.search_step / 3 - 1) % nz];
                 else if (zones && search_zones_ >= 2)
                     z = &zones[cam.search_step % nz];
+                if (zones && search_zones_ >= 2 && !cam.own_zones.empty())
+                    z = &cam.own_zones[cam.search_step % cam.own_zones.size()];
                 if (z && zone_region(z->region, (float)img.width, (float)img.height, reg)) use = &reg, turns = z->turns;
-                ++cam.search_step;
+                // handpeek: a hand lost a moment ago most often comes back where it went: one search in hint_every_
+                // looks there, at its size and turned fingers-up (then a quarter either side).
+                bool hinted = false;
+                if (zones && hint_every_ > 0 && !hints_.empty() && cam.hint_step++ % hint_every_ == 0)
+                    hinted = hint_region(cam, img, hints_[(cam.hint_step / hint_every_) % hints_.size()], cam.hint_step / hint_every_, reg, turns);
+                if (hinted) use = &reg;
+                else ++cam.search_step;
                 for (const Palm& p : cam.models.detect_palms(img, turns, min_palm_, use)) finds.push_back(rect_from_palm(p));
                 cam.detect_ms += cam.models.last_detect_ms;
             }
@@ -621,6 +648,30 @@ private:
     std::vector<Hand3D> last_hands_;
     float min_palm_ = 0.25f, min_presence_ = 0.5f, keep_presence_ = 0.4f, min_meta_ = 0.6f;
     int search_zones_ = 0;  // handpeek: mediapipe_search_zones
+    int hint_every_ = 2;
+    std::vector<BackendInput::SearchHint> hints_;
+
+    // The square to search for a lost hand in this camera: around where it was (kept on the picture: a hand that left
+    // the view comes back at its edge), 2.5 hands wide. False if it's behind the camera.
+    bool hint_region(const Cam& cam, const Image& img, const BackendInput::SearchHint& h, int n, HandModels::Region& r,
+                     int& turns) const {
+        double u = 0, v = 0, wu = 0, wv = 0, ku = 0, kv = 0;
+        const Vec3 pc = transform(inverse(cam.head_from_camera), h.center);
+        const Vec3 pw = transform(inverse(cam.head_from_camera), h.wrist);
+        const Vec3 pk = transform(inverse(cam.head_from_camera), h.knuckle);
+        if (pc.z < 0.08f || !cam.kb4.project(pc, u, v) || !cam.kb4.project(pw, wu, wv) || !cam.kb4.project(pk, ku, kv))
+            return false;
+        const float W = static_cast<float>(img.width), H = static_cast<float>(img.height), L = std::max(W, H);
+        // wrist to knuckle is about 45% of the hand's length
+        const float len = std::hypot(static_cast<float>(ku - wu), static_cast<float>(kv - wv)) / 0.45f;
+        r.side = std::clamp(2.5f * len, L / 3, L);
+        r.cx = std::clamp(static_cast<float>(u), 0.0f, W);
+        r.cy = std::clamp(static_cast<float>(v), 0.0f, H);
+        const int up = calib::upright_turn(static_cast<float>(ku - wu), static_cast<float>(kv - wv));
+        const int around[4] = {0, 0, 1, 3};
+        turns = (up + around[n % 4]) % 4;
+        return true;
+    }
     bool meta_only_ = false, meta_direct_ = false;
     int detect_every_ = 3;
     double idle_after_s_ = 5, idle_search_ms_ = 100, held_search_ms_ = 500;

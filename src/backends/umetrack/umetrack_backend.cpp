@@ -36,6 +36,7 @@
 #include "backends/umetrack/microgestures.h"
 #include "backends/umetrack/ume_geometry.h"
 #include "common/cpu_place.h"
+#include "common/room_calib.h"
 #include "common/png_writer.h"
 #include "gestures/one_euro.h"
 
@@ -216,6 +217,14 @@ public:
         min_visible_ = cfg.get_int("umetrack_min_visible_landmarks", 11);
         view_ease_ms_ = static_cast<float>(cfg.get_double("umetrack_view_change_ease_ms", 250));
         strayed_m_ = static_cast<float>(cfg.get_double("umetrack_strayed_m", 0.15));
+        // handpeek: finds placed by the landmark model have a measured depth, so "the same hand" can also mean "within
+        // umetrack_duplicate_max_m" (0: along a camera's line of sight, whatever the distance, as for guessed finds).
+        dup_max_m_ = static_cast<float>(cfg.get_double("umetrack_duplicate_max_m", 0));
+        // handpeek: a find labelled as a side already followed, this far from it, while the other side is free: it's
+        // the other hand, mislabelled (0 = skip it, as before).
+        side_swap_m_ = static_cast<float>(cfg.get_double("umetrack_side_swap_m", 0));
+        // handpeek: the finder looks where a hand was lost for this long after (0 = off).
+        lost_search_s_ = cfg.get_double("umetrack_lost_search_s", 0);
         // A spot where a new hand turned out not to be one (implausible pose, or Meta's model clearly saw no hand) is
         // rested this long (seconds, 0 = off): finds there are skipped. Short on purpose: a long memory (Meta's
         // false-positive memory, removed) kept real hands away for minutes (Minty, 2026-11-22).
@@ -227,6 +236,11 @@ public:
         std::string scale_s = cfg.get_string("umetrack_hand_scale", "auto");
         auto_scale_ = scale_s == "auto";
         float scale = auto_scale_ ? 1.0f : static_cast<float>(cfg.get_double("umetrack_hand_scale", 1.0));
+        // umetrack_hand_scale_start (room calibration): the user's measured size, to start from before "auto" measures.
+        if (auto_scale_) {
+            const double st = cfg.get_double("umetrack_hand_scale_start", 0);
+            if (st > 0.7 && st < 1.4) scale = static_cast<float>(st);
+        }
         size_samples_ = std::max(5, cfg.get_int("umetrack_size_samples", 40));
         shape_target_ = std::max(0, cfg.get_int("hand_shape_samples", 200));
         // Once the hand shape check has its samples: 1 = set each digit's length from it (and, with
@@ -869,6 +883,7 @@ private:
             Track& t = tracks_[c.side];
             if (!t.active || t.gen != c.gen) continue;
             t.last_presence = c.presence;
+            calib::set_hand_scale(scale_);
             stats_.check_runs += c.runs;
             stats_.equalized += c.equalized;
             if (c.presence >= 0 && skeleton_max_ > 0) {
@@ -960,7 +975,19 @@ private:
                 bool failing = t.misses >= 2;  // two of MediaPipe's checks in a row (a fist or palm can fail one)
                 if (failing && distance(center_of(t.mp), center_of(mp)) > strayed_m_) strayed = replace = true;
             }
-            if (tracks_[side].active && !replace) continue;
+            if (tracks_[side].active && !replace && side_swap_m_ > 0) {
+                const int other = 1 - side;
+                if (!tracks_[other].active && !(paused_ & (1 << other)) &&
+                    distance(center_of(tracks_[side].mp), center_of(mp)) > side_swap_m_) {
+                    side = other;
+                    replace = strayed = false;
+                    ++stats_.side_swaps;
+                }
+            }
+            if (tracks_[side].active && !replace) {
+                ++stats_.side_busy;
+                continue;
+            }
             bool taken = false;  // already followed under the other side?
             for (int k = 0; k < 2; ++k)
                 if (k != side && tracks_[k].active && distance(tracks_[k].mp[0], mp[0]) < 0.05f) taken = true;
@@ -976,7 +1003,8 @@ private:
             Vec3 fc = center_of(mp);
             for (int k = 0; k < 2 && !taken; ++k) {
                 if (!tracks_[k].active || (k == side && replace)) continue;
-                if (same_spot(fc, center_of(tracks_[k].mp), wc)) {
+                if (same_spot(fc, center_of(tracks_[k].mp), wc) &&
+                    (dup_max_m_ <= 0 || guess_seeds_ || distance(fc, center_of(tracks_[k].mp)) < dup_max_m_)) {
                     taken = true;
                     ++stats_.dupes;
                 }
@@ -1075,6 +1103,13 @@ private:
         }
         if (!job->search && job->checks.empty() && job->measures.empty()) return;
         if (job->search) last_search_ = now;
+        if (job->search && lost_search_s_ > 0) {
+            const Mat4 head_from_world = Mat4::from_pose(world_from_head_).inverse();
+            for (int k = 0; k < 2; ++k)
+                if (lost_valid_[k] && !tracks_[k].active && std::chrono::duration<double>(now - lost_at_[k]).count() < lost_search_s_)
+                    job->in.hints.push_back({head_from_world.apply(lost_pos_[k]), head_from_world.apply(lost_mp_[k][0]),
+                                             head_from_world.apply(lost_mp_[k][9])});
+        }
         job->in.head = in.head;
         job->in.head_valid = in.head_valid;
         job->world_from_head = world_from_head_;
@@ -1191,6 +1226,7 @@ private:
             seen_valid_[side] = true;
             if (real && !tracks_[side].guess && tracks_[side].frames >= 10) {  // a real hand, not a find being checked
                 lost_pos_[side] = center_of(tracks_[side].mp);
+                lost_mp_[side] = tracks_[side].mp;
                 lost_at_[side] = Clock::now();
                 lost_valid_[side] = true;
             }
@@ -1649,6 +1685,30 @@ private:
         for (size_t r = 0; r < ranked.size() && best < min_presence_; ++r)
             for (int v = 0; v < variants && best < min_presence_; ++v) run(r, v);
         c.presence = best;
+        if (calib::phase() == calib::kVisible && best >= min_presence_) {
+            // where this hand is in each searching camera's image (for this user's own search order)
+            for (size_t k = 0; k < cams.size(); ++k) {
+                if (names_[k] != "slam_left" && names_[k] != "slam_right") continue;
+                const Mat4 cam_from_world = cams[k].head_from_camera.inverse();
+                double px[kMpJoints][2];
+                bool ok = true;
+                float cx = 0, cy = 0;
+                for (int j = 0; j < kMpJoints && ok; ++j) {
+                    const Vec3 p = cam_from_world.apply(joints[j]);
+                    ok = p.z > 0.05f && cams[k].kb4.project(p, px[j][0], px[j][1]);
+                    cx += static_cast<float>(px[j][0]) / kMpJoints, cy += static_cast<float>(px[j][1]) / kMpJoints;
+                }
+                if (!ok || cx < 0 || cy < 0 || cx > cams[k].width || cy > cams[k].height) continue;
+                const float len = std::hypot(static_cast<float>(px[12][0] - px[0][0]), static_cast<float>(px[12][1] - px[0][1]));
+                const int turn = calib::upright_turn(static_cast<float>(px[9][0] - px[0][0]), static_cast<float>(px[9][1] - px[0][1]));
+                calib::add_zone_sample(names_[k], cams[k].width, cams[k].height, cx, cy, len, turn);
+            }
+        }
+        if (calib::phase() != calib::kOff && !ranked.empty() && best >= 0) {
+            calib::add_presence(best);
+            const CameraFrame* f = img[ranked[0].second];
+            calib::measure_grey(f->data, f->width, f->height, f->stride, proj[0].px.data());
+        }
         if (skeleton_max_ <= 0 || best < min_presence_) return;  // not seen as a hand: the miss count's business
         for (size_t r = 0; r < ranked.size() && !agree; ++r)
             for (int v = 0; v < variants && !agree; ++v)
@@ -1826,7 +1886,10 @@ private:
                      stats_.relabels ? (" (" + std::to_string(stats_.relabels) + " side corrected)").c_str() : "",
                      stats_.refound ? (" (" + std::to_string(stats_.refound) + " re-found while doubtful)").c_str() : "",
                      ((stats_.dupes ? ", " + std::to_string(stats_.dupes) + " finds of a hand already followed skipped" : std::string()) +
-                      (stats_.hidden_dropped ? ", " + std::to_string(stats_.hidden_dropped) + " dropped after being unsure too long" : std::string()))
+                      (stats_.hidden_dropped ? ", " + std::to_string(stats_.hidden_dropped) + " dropped after being unsure too long" : std::string()) +
+                      (stats_.side_swaps ? ", " + std::to_string(stats_.side_swaps) + " finds given to the other side" : std::string()) +
+                      (stats_.side_busy ? ", " + std::to_string(stats_.side_busy) + " finds of a side already followed skipped" : std::string()) +
+                      (stats_.rest_skipped ? ", " + std::to_string(stats_.rest_skipped) + " finds at a resting spot skipped" : std::string()))
                          .c_str(),
                      stats_.drops, last_drop_.empty() ? "" : " (last: ", last_drop_.empty() ? "" : (last_drop_ + ")").c_str(),
                      stats_.bridged ? (", gaps bridged " + std::to_string(stats_.bridged) + " frames").c_str() : "",
@@ -1915,7 +1978,7 @@ private:
         double emm_ms = 0;
         int frames = 0, checks = 0, searches = 0, seeds = 0, drops = 0, relabels = 0, refound = 0, bridged = 0, hidden = 0,
             out_of_reach = 0, dupes = 0, hidden_dropped = 0, half_skipped = 0, low_skipped = 0, hand_frames = 0, near_controller = 0, strayed = 0,
-            rest_skipped = 0, net_frames = 0, cam_changes = 0;
+            rest_skipped = 0, net_frames = 0, cam_changes = 0, side_swaps = 0, side_busy = 0;
         int check_runs = 0, equalized = 0, skeleton_disagree = 0, skeleton_drops = 0, probation = 0, probation_passed = 0, probation_hidden = 0;
     } stats_;
 
@@ -1960,6 +2023,9 @@ private:
     int check_every_ = 4, min_visible_ = 11;
     float view_ease_ms_ = 250;
     float strayed_m_ = 0.15f, rest_s_ = 1.5f;
+    float dup_max_m_ = 0, side_swap_m_ = 0;
+    double lost_search_s_ = 0;
+    std::array<Vec3, kMpJoints> lost_mp_[2]{};
     double hidden_drop_ms_ = 1000;
     struct Spot {
         Vec3 pos;

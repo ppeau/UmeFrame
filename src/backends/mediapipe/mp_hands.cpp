@@ -1,6 +1,7 @@
 #include "backends/mediapipe/mp_hands.h"
 
 #include "backends/mediapipe/crop_equalize.h"
+#include "common/room_calib.h"
 
 #include <algorithm>
 #include <chrono>
@@ -109,8 +110,11 @@ std::vector<Palm> HandModels::detect_palms(const Image& img, int quarter_turns, 
         x = M[0] * u + M[1] * v + M[2];
         y = M[3] * u + M[4] * v + M[5];
     };
+    const bool calibrating = calib::phase() != calib::kOff;
+    float best_score = 0;
     for (int i = 0; i < kAnchors; ++i) {
         float score = 1.0f / (1.0f + std::exp(-std::clamp(sc[i], -100.0f, 100.0f)));
+        if (calibrating) best_score = std::max(best_score, score);
         if (score < min_score) continue;
         const float* r = raw + static_cast<size_t>(i) * 18;
         Palm p;
@@ -132,6 +136,7 @@ std::vector<Palm> HandModels::detect_palms(const Image& img, int quarter_turns, 
         if (!overlaps) keep.push_back(p);
     }
     last_detect_ms = static_cast<float>(ms_since(t0));
+    if (calibrating) calib::add_palm_max(best_score);
     return keep;
 }
 
