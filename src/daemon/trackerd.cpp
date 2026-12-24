@@ -39,6 +39,10 @@
 #include "daemon/media_topology.h"
 #include "output/hand_processor.h"
 #include "output/packet.h"
+#if __has_include("../../../../src/tracker/frames_shm.h")  // built inside peekengine (its third_party/umeframe)
+#include "../../../../src/tracker/frames_shm.h"  // pictures of the room for the apps
+#define PEEK_FRAMES 1
+#endif
 
 using namespace fht;
 using Clock = std::chrono::steady_clock;
@@ -868,6 +872,58 @@ int main(int argc, char** argv) {
     int fast_cap = cfg.get_int("fast_hands_max_rate", 0);
     int64_t last_emit_ts = 0;
     uint64_t capped = 0;
+#ifdef PEEK_FRAMES
+    // peekengine (peek_share_frames = 1, only in the shared tracker): the lower cameras' pictures with their poses, 5
+    // sets a second, while an app wants them (src/tracker/frames_shm.h); hands are tracked only while an app wants hands.
+    const bool share_frames = cfg.get_bool("peek_share_frames", false);
+    bool hands_wanted = true, frames_wanted = false;
+    int64_t last_client_check = 0, last_shared = 0;
+    peek::FramesWriter frames_out;
+    auto share_set = [&](const std::vector<ImagePtr>& imgs) {
+        const int64_t now = peek::hands_now_ns();
+        if (now - last_client_check > 500'000'000) {
+            last_client_check = now;
+            const bool f = peek::tracker_client_age(true) < 4, h = peek::tracker_client_age(false) < 4;
+            if (f != frames_wanted) log(f ? "sharing pictures of the room" : "no app wants pictures of the room any more");
+            if (h != hands_wanted) log(h ? "an app wants the hands" : "no app wants the hands: not tracking them");
+            frames_wanted = f, hands_wanted = h;
+            if (!f) frames_out.drop();
+        }
+        if (!frames_wanted || now - last_shared < 200'000'000) return;
+        const Image* im[2] = {nullptr, nullptr};
+        const FrameCamera* cal[2] = {nullptr, nullptr};
+        Pose at[2];
+        for (const auto& i : imgs) {
+            const std::string& r = roles[i->camera];
+            const int k = r == "slam_left" ? 0 : r == "slam_right" ? 1 : -1;
+            if (k >= 0) im[k] = i.get(), cal[k] = calib.find(r);
+        }
+        for (int k = 0; k < 2; ++k) {
+            Pose head;
+            if (!im[k] || !cal[k] || cal[k]->width != im[k]->width || cal[k]->height != im[k]->height ||
+                im[k]->width > peek::kFrameMaxW || im[k]->height > peek::kFrameMaxH || !head_feed.at(im[k]->timestamp_ns, head))
+                return;
+            at[k] = head * cal[k]->head_from_camera;
+        }
+        last_shared = now;
+        frames_out.write(im[0]->timestamp_ns, [&](peek::CameraFrame (&c)[2]) {
+            for (int k = 0; k < 2; ++k) {
+                const KB4& l = cal[k]->kb4;
+                c[k].width = im[k]->width, c[k].height = im[k]->height;
+                c[k].fx = l.fx, c[k].fy = l.fy, c[k].cx = l.cx, c[k].cy = l.cy;
+                for (int j = 0; j < 4; ++j) c[k].k[j] = l.k[j];
+                const Quat q = at[k].orientation;
+                const Vec3 t = at[k].position;
+                const float m[3][4] = {
+                    {1 - 2 * (q.y * q.y + q.z * q.z), 2 * (q.x * q.y - q.w * q.z), 2 * (q.x * q.z + q.w * q.y), t.x},
+                    {2 * (q.x * q.y + q.w * q.z), 1 - 2 * (q.x * q.x + q.z * q.z), 2 * (q.y * q.z - q.w * q.x), t.y},
+                    {2 * (q.x * q.z - q.w * q.y), 2 * (q.y * q.z + q.w * q.x), 1 - 2 * (q.x * q.x + q.y * q.y), t.z}};
+                std::memcpy(c[k].room_from_camera, m, sizeof m);
+                std::memcpy(c[k].luma, im[k]->pixels.data(), im[k]->pixels.size());
+            }
+        });
+    };
+#endif
     auto emit = [&](const FrameSet& s) {
         // Let every camera show up before the first set, so the backend starts with the whole rig. Disarmed: drop it.
         bool drop = !armed || Clock::now() - first_frame < std::chrono::milliseconds(500);
@@ -893,6 +949,12 @@ int main(int argc, char** argv) {
             }
         }
         if (imgs.empty()) return;
+#ifdef PEEK_FRAMES
+        if (share_frames) {  // pictures for finding the room again; no hand tracking unless an app wants hands
+            share_set(imgs);
+            if (!hands_wanted) return;
+        }
+#endif
         std::lock_guard<std::mutex> lk(box.m);
         if (box.fresh) ++box.replaced;
         box.set.swap(imgs);
