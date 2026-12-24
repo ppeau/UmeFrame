@@ -2,8 +2,10 @@
 //   hidden:  the user's hands are out of view and they look around: what the detector and the hand check say about
 //            the room alone (the highest palm score of each detector run, the check scores of what it took for a hand).
 //   visible: the user moves their hands in view: the same scores on real hands, and the hand's size.
-// The app writes the phase to a command file (room_calibration_file: "hidden", "visible", "done" or "cancel"); the daemon
-// reads it every second. On "done" it writes the settings the room calls for to user_config (read after
+// The app writes the phase to a command file (room_calibration_file: "hidden", "visible", "pause", "hidden+" or "visible+" to go on
+// after a pause, "done" or "cancel"); the daemon
+// reads it every quarter of a second, and while it measures writes <room_calibration_file>.live: the detector's runs so far
+// ("runs N") and what it takes for a hand in the room ("suspect eye dir hits palm check", tracking space). On "done" it writes the settings the room calls for to user_config (read after
 // tracker.conf, kept across updates) and a report next to the command file (<room_calibration_file>.result), and the app
 // restarts the tracker so the settings apply.
 // Also measured, but used for nothing yet (logged and reported, to see first whether it tells hands from other things):
@@ -37,8 +39,17 @@ struct ZoneSample {
     int turn;
 };
 
+// Hidden phase: something in the room that the palm detector takes for a hand: seen from `eye` (the camera, in the tracking
+// space) in the direction `dir`; how many detector runs fired there, the best palm score, the best hand check.
+struct Suspect {
+    float eye[3], dir[3];
+    int hits;
+    float palm, check;
+};
+
 struct State {
     std::mutex m;
+    std::vector<Suspect> suspects;
     Phase phase = kOff;
     PhaseData d[3];
     float hand_scale = 0;  // the tracker's hand size (x generic) during the visible phase
@@ -54,10 +65,12 @@ inline Phase phase() {
     std::lock_guard<std::mutex> l(state().m);
     return state().phase;
 }
-inline void set_phase(Phase p) {
+inline void set_phase(Phase p, bool more = false) {  // more: goes on with what was measured before a pause
     std::lock_guard<std::mutex> l(state().m);
     state().phase = p;
+    if (more) return;
     if (p != kOff) state().d[p] = PhaseData{};
+    if (p == kHidden) state().suspects.clear();
     if (p == kVisible) state().hand_scale = 0, state().zones.clear();
 }
 inline void add_palm_max(float s) {
@@ -67,6 +80,26 @@ inline void add_palm_max(float s) {
 inline void add_presence(float p) {
     std::lock_guard<std::mutex> l(state().m);
     if (state().phase != kOff && state().d[state().phase].presence.size() < 20000) state().d[state().phase].presence.push_back(p);
+}
+// Detector runs so far in this phase: the app counts a part of the room as looked at only once enough of them ran there.
+inline int runs() {
+    std::lock_guard<std::mutex> l(state().m);
+    return static_cast<int>(state().d[state().phase == kVisible ? kVisible : kHidden].palm_max.size());
+}
+// A find of one detector run while the hands are hidden. The same thing: within 8 degrees of where it was seen before.
+inline void add_suspect(const float eye[3], const float dir[3], float palm, float check) {
+    std::lock_guard<std::mutex> l(state().m);
+    if (state().phase != kHidden) return;
+    for (Suspect& s : state().suspects)
+        if (s.dir[0] * dir[0] + s.dir[1] * dir[1] + s.dir[2] * dir[2] > 0.99027f) {
+            ++s.hits, s.palm = std::max(s.palm, palm), s.check = std::max(s.check, check);
+            return;
+        }
+    if (state().suspects.size() < 200) state().suspects.push_back({{eye[0], eye[1], eye[2]}, {dir[0], dir[1], dir[2]}, 1, palm, check});
+}
+inline std::vector<Suspect> suspects() {
+    std::lock_guard<std::mutex> l(state().m);
+    return state().suspects;
 }
 inline void add_grey(float skin, float past) {
     std::lock_guard<std::mutex> l(state().m);

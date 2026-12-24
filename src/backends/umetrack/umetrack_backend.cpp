@@ -1059,7 +1059,9 @@ private:
         bool resting = (in.held & ~in.paused & 3) != 0;
         bool holding = held_search_ms_ > 0 && (in.held & 3) && !resting;
         double pace = 0;
-        if (!any) {
+        const bool measuring = calib::phase() == calib::kHidden;  // handpeek: the room calibration looks at the whole room
+        if (measuring) free_side = true;
+        if (!any && !measuring) {
             if (resting) pace = idle_search_ms_;
             else if (holding) pace = std::max(held_search_ms_, idle ? idle_search_ms_ : 0.0);
             else if (idle) pace = idle_search_ms_;

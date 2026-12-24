@@ -238,11 +238,12 @@ public:
             // A controller moving in a hand: look only every idle_search_held_ms; resting in it (maybe put down):
             // every idle_search_ms (as in UmeTrack).
             bool resting = (in.held & ~in.paused & 3) != 0;
-            bool idle = !any && idle_search_ms_ > 0 &&
+            bool idle = !any && idle_search_ms_ > 0 && calib::phase() != calib::kHidden &&
                         std::chrono::duration<double>(now - last_hand_).count() > idle_after_s_;
             double pace = 0;
             if (!any) {
-                if (resting) pace = idle_search_ms_;
+                if (calib::phase() == calib::kHidden) pace = 0;  // (the room calibration: the whole room, at full pace)
+                else if (resting) pace = idle_search_ms_;
                 else if (held_search_ms_ > 0 && (in.held & 3)) pace = std::max(held_search_ms_, idle ? idle_search_ms_ : 0.0);
                 else if (idle) pace = idle_search_ms_;
             }
@@ -264,6 +265,7 @@ public:
             ++n;
         }
         head_ok_ = in.head_valid;
+        head_ = in.head;
         head_pos_ = in.head.position;
         hints_ = in.hints;
         // One shared pass of Meta's detector for every camera that would look for hands now (Meta-only finding).
@@ -457,6 +459,7 @@ private:
         std::vector<HandLandmarks> guesses;  // direct mode: Meta's finds, not followed here
         if (look) {
             std::vector<HandRect> finds;
+            std::vector<Palm> palms;
             if (!cam.meta.loaded() || !meta_only_) {
                 const bool left = cam.name == "slam_left", right = cam.name == "slam_right";
                 const ZoneStep* zones = nullptr;
@@ -492,7 +495,7 @@ private:
                     hinted = hint_region(cam, img, hints_[(cam.hint_step / hint_every_) % hints_.size()], cam.hint_step / hint_every_, reg, turns);
                 if (hinted) use = &reg;
                 else ++cam.search_step;
-                for (const Palm& p : cam.models.detect_palms(img, turns, min_palm_, use)) finds.push_back(rect_from_palm(p));
+                for (const Palm& p : cam.models.detect_palms(img, turns, min_palm_, use)) finds.push_back(rect_from_palm(p)), palms.push_back(p);
                 cam.detect_ms += cam.models.last_detect_ms;
             }
             if (cam.meta.loaded()) {
@@ -513,6 +516,17 @@ private:
             }
             cam.turn = (cam.turn + 1) % 4;
             ++cam.detect_runs;
+            // handpeek: the room calibration, hands hidden: what the detector finds is a thing of the room. Where it is
+            // is kept, with what the hand check says of it.
+            if (head_ok_ && calib::phase() == calib::kHidden)
+                for (size_t i = 0; i < palms.size(); ++i) {
+                    const HandLandmarks lm = cam.models.landmarks(img, finds[i]);
+                    if (!lm.valid || lm.presence < min_presence_) continue;  // it would go no further: no false hand from it
+                    const Pose at = head_ * cam.head_from_camera;
+                    const Vec3 d = rotate(at.orientation, cam.kb4.unproject(palms[i].cx, palms[i].cy));
+                    const float eye[3] = {at.position.x, at.position.y, at.position.z}, dir[3] = {d.x, d.y, d.z};
+                    calib::add_suspect(eye, dir, palms[i].score, lm.presence);
+                }
             for (const HandRect& r : finds) {
                 Track* slot = !cam.tracks[0].active ? &cam.tracks[0] : (!cam.tracks[1].active ? &cam.tracks[1] : nullptr);
                 if (!slot) break;
@@ -683,6 +697,7 @@ private:
     double false_find_s_ = 0.0;
     bool head_ok_ = false;
     Vec3 head_pos_{};
+    Pose head_;
     size_t next_detect_ = 0;
     int64_t last_seen_ns_[2] = {0, 0};
     Vec3 last_wrist_[2] = {};

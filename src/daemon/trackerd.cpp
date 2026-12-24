@@ -73,6 +73,17 @@ void room_calibration(const fht::Config& cfg) {
         std::fclose(f);
     }
     while (!cmd.empty() && (cmd.back() == '\n' || cmd.back() == ' ')) cmd.pop_back();
+    if (!first && fht::calib::phase() != fht::calib::kOff) {
+        const std::string live = cmd_path + ".live", tmp = live + ".tmp";
+        if (FILE* f = std::fopen(tmp.c_str(), "w")) {
+            std::fprintf(f, "runs %d\n", fht::calib::runs());
+            for (const auto& s : fht::calib::suspects())
+                std::fprintf(f, "suspect %.4f %.4f %.4f %.5f %.5f %.5f %d %.3f %.3f\n", s.eye[0], s.eye[1], s.eye[2], s.dir[0], s.dir[1],
+                             s.dir[2], s.hits, s.palm, s.check);
+            std::fclose(f);
+            std::rename(tmp.c_str(), live.c_str());
+        }
+    }
     if (first || cmd == last) {
         first = false, last = cmd;
         return;
@@ -81,6 +92,8 @@ void room_calibration(const fht::Config& cfg) {
     namespace c = fht::calib;
     if (cmd == "hidden") c::set_phase(c::kHidden), log("room calibration: hands hidden, measuring the room");
     else if (cmd == "visible") c::set_phase(c::kVisible), log("room calibration: hands in view, measuring them");
+    else if (cmd == "hidden+" || cmd == "visible+") c::set_phase(cmd[0] == 'h' ? c::kHidden : c::kVisible, true), log("room calibration: goes on (%s)", cmd.c_str());
+    else if (cmd == "pause") c::set_phase(c::kOff), log("room calibration: paused");
     else if (cmd == "cancel") c::set_phase(c::kOff), log("room calibration: cancelled");
     else if (cmd == "done") {
         const c::Result r = c::finish();
@@ -855,7 +868,7 @@ int main(int argc, char** argv) {
     uint64_t tc_full = 0, tc_partial = 0;
     int timing_bad = 0, head_resumes_seen = 0;  // rig index -> last frame
     uint64_t token = 0, frames = 0, scene = 0, dark = 0;
-    auto start = Clock::now(), last_stats = start, last_reload = start;
+    auto start = Clock::now(), last_stats = start, last_reload = start, last_calibration = start;
     Clock::time_point ready_at{};  // when the backend started (the settings check waits for it to read its own)
     // Settings read only when the backend starts: changing them live does nothing until the tracker restarts.
     const char* restart_keys[] = {"backend", "umetrack_model", "umetrack_emm", "umetrack_threads", "umetrack_hand_scale",
@@ -1085,9 +1098,9 @@ int main(int argc, char** argv) {
             }
         }
         auto now = Clock::now();
+        if (now - last_calibration > std::chrono::milliseconds(250)) last_calibration = now, room_calibration(cfg);
         if (now - last_reload > std::chrono::seconds(1)) {
             last_reload = now;
-            room_calibration(cfg);
             if (uint32_t pc = head_feed.pc_address(); pc && pc != out.last_found) out.configure(cfg, pc);
             if (cfg.reload_if_changed()) {
                 log("config reloaded");
